@@ -1,0 +1,164 @@
+"""Cloud runtime helper for Streamlit Community Cloud single-repo deployments.
+
+Synchronizes `st.secrets` into environment variables and can optionally boot the
+FastAPI backend on loopback when `BACKEND_URL` points locally and is not yet
+running (e.g., Streamlit Community Cloud). Zero database/ORM imports here.
+"""
+
+from __future__ import annotations
+
+import atexit
+import os
+import subprocess
+import sys
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+from frontend.services.api_client import APIClient, APIClientError, normalize_backend_url
+
+_BACKEND_PROCESS: subprocess.Popen[bytes] | None = None
+
+
+def is_local_backend_url(url: str) -> bool:
+    """Return True only when the URL targets loopback (localhost / 127.0.0.1)."""
+    parsed = urlparse(normalize_backend_url(url))
+    return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost")
+
+
+def _extract_port(url: str, default: int = 8000) -> int:
+    parsed = urlparse(normalize_backend_url(url))
+    if parsed.port:
+        return parsed.port
+    return 443 if parsed.scheme == "https" else default
+
+
+def sync_streamlit_secrets(secrets_mapping: Any | None = None) -> int:
+    """Copy top-level scalar keys from Streamlit secrets into `os.environ`.
+
+    Returns the number of environment variables populated.
+    """
+    if secrets_mapping is None:
+        try:
+            import streamlit as st
+
+            secrets_mapping = st.secrets
+        except Exception:
+            return 0
+
+    populated = 0
+    try:
+        items = list(secrets_mapping.items())
+    except Exception:
+        return 0
+
+    for key, value in items:
+        if isinstance(value, (str, int, float, bool)):
+            env_key = str(key).strip()
+            env_val = str(value)
+            if not env_key or not env_val:
+                continue
+            if not os.environ.get(env_key):
+                os.environ[env_key] = env_val
+                populated += 1
+    return populated
+
+
+def _cleanup_backend() -> None:
+    global _BACKEND_PROCESS
+    if _BACKEND_PROCESS is not None and _BACKEND_PROCESS.poll() is None:
+        try:
+            _BACKEND_PROCESS.terminate()
+            _BACKEND_PROCESS.wait(timeout=3)
+        except Exception:
+            try:
+                _BACKEND_PROCESS.kill()
+            except Exception:
+                pass
+    _BACKEND_PROCESS = None
+
+
+def _start_embedded_uvicorn(port: int) -> subprocess.Popen[bytes]:
+    global _BACKEND_PROCESS
+    if _BACKEND_PROCESS is not None and _BACKEND_PROCESS.poll() is None:
+        return _BACKEND_PROCESS
+
+    env = os.environ.copy()
+    env.setdefault("BACKEND_URL", f"http://127.0.0.1:{port}")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "backend.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--log-level",
+            "warning",
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    _BACKEND_PROCESS = proc
+    atexit.register(_cleanup_backend)
+    return proc
+
+
+def _maybe_run_auto_seed() -> None:
+    flag = os.getenv("AUTO_SEED_DEMO", "").strip().lower()
+    if flag not in ("1", "true", "yes"):
+        return
+    admin_pw = os.getenv("SEED_ADMIN_PASSWORD", "").strip()
+    if not admin_pw or admin_pw.startswith("replace_with_"):
+        return
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "scripts.seed_data"],
+            env=os.environ.copy(),
+            check=False,
+            timeout=25,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def ensure_backend_running() -> dict[str, Any]:
+    """Ensure backend API is reachable; auto-boot locally on single-container hosts."""
+    import streamlit as st
+
+    sync_streamlit_secrets()
+    backend_url = normalize_backend_url(os.getenv("BACKEND_URL", "http://127.0.0.1:8000"))
+    client = APIClient(base_url=backend_url)
+
+    try:
+        health = client.check_health()
+        return {"ready": health.get("status") == "ok", "mode": "external", "url": backend_url}
+    except APIClientError:
+        pass
+
+    if not is_local_backend_url(backend_url):
+        return {"ready": False, "mode": "remote_unreachable", "url": backend_url}
+
+    port = _extract_port(backend_url, default=8000)
+
+    @st.cache_resource(show_spinner="Sunucu servisi başlatılıyor...")
+    def _boot_once(target_port: int) -> bool:
+        _start_embedded_uvicorn(target_port)
+        probe = APIClient(base_url=f"http://127.0.0.1:{target_port}")
+        deadline = time.monotonic() + 18.0
+        while time.monotonic() < deadline:
+            try:
+                if probe.check_health().get("status") == "ok":
+                    _maybe_run_auto_seed()
+                    return True
+            except APIClientError:
+                time.sleep(0.35)
+        return False
+
+    ready = _boot_once(port)
+    return {"ready": ready, "mode": "embedded", "url": backend_url}
