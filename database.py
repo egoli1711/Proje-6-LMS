@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from backend.core.config import get_settings
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def normalize_database_url(database_url: str) -> str:
+    """Anchor relative sqlite:///./... URLs to the project root directory."""
+    if database_url.startswith("sqlite:///./"):
+        rel = database_url[len("sqlite:///./") :]
+        abs_path = (PROJECT_ROOT / rel).resolve()
+        return f"sqlite:///{abs_path.as_posix()}"
+    return database_url
 
 
 class Base(DeclarativeBase):
@@ -28,7 +40,7 @@ def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any)
 
 def create_db_engine(database_url: str | None = None, **kwargs: Any) -> Engine:
     """Create a SQLAlchemy engine compatible with SQLite and PostgreSQL."""
-    url = database_url or get_settings().database_url
+    url = normalize_database_url(database_url or get_settings().database_url)
     connect_args: dict[str, Any] = kwargs.pop("connect_args", {})
     if url.startswith("sqlite"):
         connect_args.setdefault("check_same_thread", False)

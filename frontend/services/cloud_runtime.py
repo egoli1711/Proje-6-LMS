@@ -1,8 +1,8 @@
 """Cloud runtime helper for Streamlit Community Cloud single-repo deployments.
 
-Synchronizes `st.secrets` into environment variables and can optionally boot the
-FastAPI backend on loopback when `BACKEND_URL` points locally and is not yet
-running (e.g., Streamlit Community Cloud). Zero database/ORM imports here.
+Synchronizes `st.secrets` into environment variables, boots the FastAPI backend
+on loopback when needed, and ensures demo accounts are seeded even across
+Streamlit Cloud hot-reloads. Zero database/ORM imports here.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from frontend.services.api_client import APIClient, APIClientError, normalize_backend_url
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SEED_REVISION = "v2-2380"
 _BACKEND_PROCESS: subprocess.Popen[bytes] | None = None
 
 
@@ -33,6 +34,16 @@ def _extract_port(url: str, default: int = 8000) -> int:
     if parsed.port:
         return parsed.port
     return 443 if parsed.scheme == "https" else default
+
+
+def _subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "").strip()
+    root_str = str(PROJECT_ROOT)
+    env["PYTHONPATH"] = f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
+    if extra:
+        env.update(extra)
+    return env
 
 
 def sync_streamlit_secrets(secrets_mapping: Any | None = None) -> int:
@@ -86,8 +97,7 @@ def _start_embedded_uvicorn(port: int) -> subprocess.Popen[bytes]:
     if _BACKEND_PROCESS is not None and _BACKEND_PROCESS.poll() is None:
         return _BACKEND_PROCESS
 
-    env = os.environ.copy()
-    env.setdefault("BACKEND_URL", f"http://127.0.0.1:{port}")
+    env = _subprocess_env({"BACKEND_URL": f"http://127.0.0.1:{port}"})
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -111,39 +121,48 @@ def _start_embedded_uvicorn(port: int) -> subprocess.Popen[bytes]:
     return proc
 
 
-def _maybe_run_auto_seed() -> None:
+def _maybe_run_auto_seed() -> bool:
     flag = os.getenv("AUTO_SEED_DEMO", "true").strip().lower()
     if flag in ("0", "false", "no"):
-        return
+        return True
     try:
-        subprocess.run(
+        result = subprocess.run(
             [sys.executable, "-m", "scripts.seed_data"],
             cwd=str(PROJECT_ROOT),
-            env=os.environ.copy(),
+            env=_subprocess_env(),
             check=False,
             timeout=25,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        return result.returncode == 0
     except Exception:
-        pass
+        return False
 
 
 def ensure_backend_running() -> dict[str, Any]:
-    """Ensure backend API is reachable; auto-boot locally on single-container hosts."""
+    """Ensure backend API is reachable and demo seed is synced for local deployments."""
     import streamlit as st
 
     sync_streamlit_secrets()
     backend_url = normalize_backend_url(os.getenv("BACKEND_URL", "http://127.0.0.1:8000"))
-    client = APIClient(base_url=backend_url)
+    is_local = is_local_backend_url(backend_url)
 
+    @st.cache_resource(show_spinner=False)
+    def _ensure_seeded_once(_revision: str) -> bool:
+        return _maybe_run_auto_seed()
+
+    client = APIClient(base_url=backend_url)
     try:
         health = client.check_health()
-        return {"ready": health.get("status") == "ok", "mode": "external", "url": backend_url}
+        ok = health.get("status") == "ok"
+        if ok and is_local:
+            _ensure_seeded_once(SEED_REVISION)
+        return {"ready": ok, "mode": "external", "url": backend_url}
     except APIClientError:
         pass
 
-    if not is_local_backend_url(backend_url):
+    if not is_local:
         return {"ready": False, "mode": "remote_unreachable", "url": backend_url}
 
     port = _extract_port(backend_url, default=8000)
@@ -156,11 +175,12 @@ def ensure_backend_running() -> dict[str, Any]:
         while time.monotonic() < deadline:
             try:
                 if probe.check_health().get("status") == "ok":
-                    _maybe_run_auto_seed()
                     return True
             except APIClientError:
                 time.sleep(0.35)
         return False
 
     ready = _boot_once(port)
+    if ready:
+        _ensure_seeded_once(SEED_REVISION)
     return {"ready": ready, "mode": "embedded", "url": backend_url}
