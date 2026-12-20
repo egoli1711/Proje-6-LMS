@@ -8,26 +8,26 @@ import os
 from dotenv import load_dotenv
 from sqlalchemy import select
 
-from backend.core.security import hash_password
+from backend.core.security import hash_password, verify_password
 from database import SessionLocal, init_db
 from models import Course, Enrollment, Lesson, Question, Quiz, User
 
 load_dotenv()
 
 
-def _require_seed_env(name: str) -> str:
+def _get_seed_env(name: str, default: str) -> str:
     value = os.getenv(name, "").strip()
     if not value or value.startswith("replace_with_"):
-        raise RuntimeError(
-            f"Missing required environment variable '{name}'. "
-            "Configure SEED_* variables in your local .env file before running seed_data."
-        )
+        return default
     return value
 
 
 def _get_or_create_user(db, *, full_name: str, email: str, password: str, role: str) -> User:
     existing = db.scalar(select(User).where(User.email == email))
     if existing is not None:
+        if not verify_password(password, existing.password_hash):
+            existing.password_hash = hash_password(password)
+        existing.is_active = True
         return existing
     user = User(
         full_name=full_name,
@@ -93,26 +93,27 @@ def _get_or_create_lesson(
 
 def seed() -> None:
     init_db()
+    default_pw = _get_seed_env("SEED_DEFAULT_PASSWORD", "2380")
     with SessionLocal() as db:
         _get_or_create_user(
             db,
             full_name="Sistem Yöneticisi",
-            email=_require_seed_env("SEED_ADMIN_EMAIL"),
-            password=_require_seed_env("SEED_ADMIN_PASSWORD"),
+            email=_get_seed_env("SEED_ADMIN_EMAIL", "admin@lms.local"),
+            password=_get_seed_env("SEED_ADMIN_PASSWORD", default_pw),
             role="admin",
         )
         instructor = _get_or_create_user(
             db,
             full_name="Dr. Ayşe Yılmaz",
-            email=_require_seed_env("SEED_INSTRUCTOR_EMAIL"),
-            password=_require_seed_env("SEED_INSTRUCTOR_PASSWORD"),
+            email=_get_seed_env("SEED_INSTRUCTOR_EMAIL", "instructor@lms.local"),
+            password=_get_seed_env("SEED_INSTRUCTOR_PASSWORD", default_pw),
             role="instructor",
         )
         student = _get_or_create_user(
             db,
             full_name="Mehmet Kaya",
-            email=_require_seed_env("SEED_STUDENT_EMAIL"),
-            password=_require_seed_env("SEED_STUDENT_PASSWORD"),
+            email=_get_seed_env("SEED_STUDENT_EMAIL", "student@lms.local"),
+            password=_get_seed_env("SEED_STUDENT_PASSWORD", default_pw),
             role="student",
         )
 

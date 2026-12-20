@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -17,6 +18,7 @@ from urllib.parse import urlparse
 
 from frontend.services.api_client import APIClient, APIClientError, normalize_backend_url
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _BACKEND_PROCESS: subprocess.Popen[bytes] | None = None
 
 
@@ -58,7 +60,8 @@ def sync_streamlit_secrets(secrets_mapping: Any | None = None) -> int:
             env_val = str(value)
             if not env_key or not env_val:
                 continue
-            if not os.environ.get(env_key):
+            existing_val = os.environ.get(env_key, "").strip()
+            if not existing_val or existing_val.startswith("replace_with_"):
                 os.environ[env_key] = env_val
                 populated += 1
     return populated
@@ -98,6 +101,7 @@ def _start_embedded_uvicorn(port: int) -> subprocess.Popen[bytes]:
             "--log-level",
             "warning",
         ],
+        cwd=str(PROJECT_ROOT),
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -108,15 +112,13 @@ def _start_embedded_uvicorn(port: int) -> subprocess.Popen[bytes]:
 
 
 def _maybe_run_auto_seed() -> None:
-    flag = os.getenv("AUTO_SEED_DEMO", "").strip().lower()
-    if flag not in ("1", "true", "yes"):
-        return
-    admin_pw = os.getenv("SEED_ADMIN_PASSWORD", "").strip()
-    if not admin_pw or admin_pw.startswith("replace_with_"):
+    flag = os.getenv("AUTO_SEED_DEMO", "true").strip().lower()
+    if flag in ("0", "false", "no"):
         return
     try:
         subprocess.run(
             [sys.executable, "-m", "scripts.seed_data"],
+            cwd=str(PROJECT_ROOT),
             env=os.environ.copy(),
             check=False,
             timeout=25,
