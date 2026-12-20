@@ -34,6 +34,7 @@ class AIService:
         settings: Settings | None = None,
         providers: list[BaseAIProvider] | None = None,
     ) -> None:
+        self._uses_default_settings = settings is None
         self.settings = settings or get_settings()
         self._explicit_providers = providers
 
@@ -55,6 +56,16 @@ class AIService:
     def _resolve_providers(self) -> list[BaseAIProvider]:
         if self._explicit_providers is not None:
             return list(self._explicit_providers)
+
+        # If running with cached default settings and no AI key is present yet,
+        # refresh once so newly edited .env keys work without restarting uvicorn.
+        if (
+            self._uses_default_settings
+            and not self.settings.is_provider_configured("gemini")
+            and not self.settings.is_provider_configured("groq")
+        ):
+            get_settings.cache_clear()
+            self.settings = get_settings()
 
         primary = self.settings.ai_provider if self.settings.ai_provider in ("gemini", "groq") else "gemini"
         secondary = "groq" if primary == "gemini" else "gemini"
